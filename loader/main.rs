@@ -5,10 +5,13 @@ mod ebpf;
 mod hosts;
 mod logging;
 mod metrics;
+mod peaks;
 mod pong;
 mod report;
 mod shutdown;
 mod telemetry;
+mod top;
+mod tune;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -30,6 +33,10 @@ Usage: xdp-loader [OPTIONS] <INTERFACE>
        xdp-loader doctor [-c <FILE>]
                                     Check the machine, the config and the
                                     running filter, and say what to change
+       xdp-loader top [-c <FILE>]   Watch the running filter live
+       xdp-loader tune [-c <FILE>] [--apply]
+                                    Suggest the [attack] budgets from the
+                                    traffic peaks of the last days
 
 SIGTERM and SIGINT stop the loader and detach the filter. SIGUSR1 and SIGHUP
 stop the loader but leave the filter attached: the next start replaces it
@@ -139,6 +146,23 @@ fn main() {
             }
         }
     }
+    if argv.first().is_some_and(|arg| arg == "top") {
+        if let Err(e) = top::run(&argv[1..]) {
+            eprintln!("error: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if argv.first().is_some_and(|arg| arg == "tune") {
+        match tune::run(&argv[1..]) {
+            Ok(true) => return,
+            Ok(false) => std::process::exit(1),
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                std::process::exit(2);
+            }
+        }
+    }
     if argv.first().is_some_and(|arg| arg == "detach") {
         if let Err(e) = detach(&argv[1..]) {
             eprintln!("error: {e:#}");
@@ -229,7 +253,7 @@ fn serve(
     config_path: &Path,
     shutdown: &Arc<Shutdown>,
 ) -> Result<()> {
-    let stats_thread = metrics::start(&mut filter.ebpf, config, shutdown)?;
+    let stats_thread = metrics::start(&mut filter.ebpf, config, config_path, shutdown)?;
     let pong_thread = pong::start(&mut filter.ebpf, config, shutdown)?;
     let telemetry_thread = telemetry::start(config, config_path, filter.mode, shutdown)?;
 

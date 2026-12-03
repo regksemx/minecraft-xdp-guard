@@ -9,11 +9,13 @@ check what happens to established connections.
 
 Run as root on Linux (dev/run.sh dev/e2e-test.sh does it in a container).
 """
+import json
 import os
+import subprocess
 import sys
 import time
 
-from harness import CLIENT_IP6, SERVER_IP6, STATE_DIR, Client, Loader, check, setup, summary, teardown
+from harness import CLIENT_IP6, SERVER_IP6, SRV, STATE_DIR, Client, Loader, check, in_ns, setup, summary, teardown
 
 CONFIG = """
 [java]
@@ -171,8 +173,30 @@ def main():
     check("metrics: status throttled", loader.metric("minecraft_status_throttled") == 1)
     check("metrics: dropped packets", loader.metric("minecraft_dropped_packets") > 10)
 
+    # ---- top reads the counters of the running program ------------------
+    config_file = os.path.join(workdir, "config.toml")
+    output = loader.run("top", "--once", "-c", config_file)
+    check("top names the attachment", "veth-srv skb" in output, output)
+    check("top counts the players", "players  2 java" in output, output)
+    check("top shows the budgets", "java logins" in output and "udp sessions" in output, output)
+    print(output, flush=True)
+
     # ---- phase 2: restart, state is kept (adoption is off) ---------------
     loader.stop()
+
+    # the stopped loader left the peaks of its quiet seconds for tune
+    with open(os.path.join(workdir, "peaks.json")) as f:
+        day = json.load(f)["days"][-1]
+    check("peaks: quiet seconds", day["quiet_secs"] >= 5 and day["flood_secs"] == 0, str(day))
+    check("peaks: logins and sessions", day["peak"]["login"] >= 1 and day["peak"]["udp_session"] >= 1, str(day))
+    output = loader.run("tune", "-c", config_file)
+    check("tune suggests budgets", "syn_budget = " in output and "udp_session_budget = " in output, output)
+    check("tune wants more than a few seconds", "without a flood so far" in output, output)
+    print(output, flush=True)
+    apply = in_ns(SRV, [loader.binary, "tune", "--apply", "-c", config_file],
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = apply.communicate()[0]
+    check("tune --apply waits for a day of peaks", apply.returncode == 2 and "waits for at least" in output, output)
     client.expect(f"echo {java}", "ok")                                # no filter in between
     output = loader.start(**DEFAULTS)
     check("pinned maps are reused", output.count("Reusing pinned map") == 7, output)

@@ -89,6 +89,17 @@ unknown IPs are challenged, and `udp_flow_pps` caps each session.
 | `good_after_secs` | 180 | A game connection of this age makes its IP a proven player (0 = never). |
 | `good_ttl_hours` | 72 | How long that lasts. |
 
+`xdp-loader tune` suggests the budgets from the recorded peaks (see
+`[metrics]`): each one is the highest rate of the last 14 days (`--days`)
+times 4, rounded up and never below a small floor, because the counts
+include proven players and a budget is split over the cpus. It suggests a
+`retry_table_slots` that holds a flood at the line rate of the network card
+for `retry_max_ms` (at most a sixteenth of the memory), and never a smaller
+table than the one configured. `--apply` writes the values into `[attack]`
+once there is a day of peaks, keeps the previous file as `config.toml.bak`,
+and leaves the reload to you. `xdp-loader doctor` warns when a budget is
+closer than 1.5 times to its peak.
+
 **`[lists]`** — `allow` and `deny`: IPv4 and IPv6 addresses or networks that
 are never inspected, or always dropped, on the protected ports.
 
@@ -127,6 +138,14 @@ log watcher.
 `poll_secs`. With metrics enabled the log also reports floods: what is being
 dropped and why. [`deploy/monitoring`](../deploy/monitoring) has a scrape job,
 alert rules for vmalert / Prometheus and a Grafana dashboard.
+
+With metrics enabled the loader also samples the counters every second and
+keeps, per day, the highest rate of new connections, logins, status
+requests, pings and sessions seen in seconds without a flood (fewer than
+1000 packets dropped). They are kept for four weeks in `peaks.json` next to
+the config file, written every 5 minutes and when the loader stops.
+`xdp-loader tune` turns them into budgets (below), `xdp-loader top` shows
+the same counters live.
 
 **`[logging]`** — `level`, `file_max_mb`.
 

@@ -3,7 +3,7 @@ use log::LevelFilter;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::hosts;
 
@@ -901,6 +901,27 @@ impl From<LogLevel> for LevelFilter {
             LogLevel::Trace => LevelFilter::Trace,
         }
     }
+}
+
+/// A file kept next to the config at `config_path` (the id of the
+/// telemetry, the traffic peaks).
+pub fn beside(config_path: &Path, name: &str) -> PathBuf {
+    config_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .join(name)
+}
+
+/// The config the commands that inspect a running filter read when not
+/// given one: the installer's, else ./config.toml.
+pub fn locate(path: Option<String>) -> Option<String> {
+    path.or_else(|| {
+        ["/etc/minecraft-xdp/config.toml", "config.toml"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .map(String::from)
+    })
 }
 
 impl Config {

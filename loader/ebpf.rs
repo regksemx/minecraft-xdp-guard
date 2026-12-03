@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use aya::maps::lpm_trie::LpmTrie;
-use aya::maps::{HashMap, MapInfo};
+use aya::maps::{HashMap, MapData, MapInfo};
 use aya::programs::links::{FdLink, PinnedLink};
 use aya::programs::xdp::{XdpLink, XdpLinkId};
 use aya::programs::{Xdp, XdpMode};
@@ -97,6 +97,56 @@ pub fn state_dir(config: &Config) -> PathBuf {
 /// exists the filter stays attached, with or without a loader process.
 fn link_pin(config: &Config, interface: &str) -> PathBuf {
     state_dir(config).join(format!("link-{interface}"))
+}
+
+/// Interfaces with a pinned attachment of this filter, sorted.
+pub fn attached_interfaces(config: &Config) -> Vec<String> {
+    let mut interfaces: Vec<String> = std::fs::read_dir(state_dir(config))
+        .map(|dir| {
+            dir.filter_map(|e| {
+                e.ok()?
+                    .file_name()
+                    .into_string()
+                    .ok()?
+                    .strip_prefix("link-")
+                    .map(String::from)
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    interfaces.sort();
+    interfaces
+}
+
+/// Id of the program behind the attachment pinned for `interface`: it
+/// changes when a new loader takes over.
+pub fn attached_program(config: &Config, interface: &str) -> Result<u32> {
+    let link = PinnedLink::from_pin(link_pin(config, interface))
+        .with_context(|| format!("no pinned attachment for {interface}"))?;
+    // dropping the descriptor leaves the attachment alone: the pin holds it
+    Ok(FdLink::from(link)
+        .info()
+        .context("cannot read the attachment")?
+        .program_id())
+}
+
+/// Opens a map of the loaded program `program_id` by name, e.g. the
+/// `stats_map` that a running loader does not pin.
+pub fn program_map(program_id: u32, name: &str) -> Result<MapData> {
+    let program = aya::programs::loaded_programs()
+        .filter_map(Result::ok)
+        .find(|p| p.id() == program_id)
+        .with_context(|| format!("program {program_id} is gone"))?;
+    let ids = program
+        .map_ids()
+        .context("cannot list the maps of the program")?
+        .context("this kernel does not list the maps of a program")?;
+    for id in ids {
+        if MapInfo::from_id(id).is_ok_and(|m| m.name_as_str() == Some(name)) {
+            return MapData::from_id(id).with_context(|| format!("cannot open map '{name}'"));
+        }
+    }
+    bail!("program {program_id} has no map '{name}'")
 }
 
 /// The loaded and attached filter.

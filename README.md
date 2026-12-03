@@ -206,9 +206,26 @@ ping_budget = 3000
 udp_session_budget = 300
 ```
 
-Run with `[metrics] enabled = true` for a few days first and set each budget
-to a few times the peak you see without an attack. A full example for a
-Java + Bedrock + NetherNet entry node: [`deploy/config.edge.toml`](deploy/config.edge.toml).
+Budgets fitted to your own traffic beat these numbers: run with
+`[metrics] enabled = true` for a few days, then let the loader pick them
+from the peaks it saw without an attack:
+
+```
+$ sudo xdp-loader tune
+minecraft-xdp-guard 1.0.5 tune
+  6 days of traffic: 5 d 22 h sampled without a flood, 14 min of floods left out
+
+                         peak/s  on                now  suggested
+  syn_budget                212  2026-11-29        off        850
+  login_budget               14  2026-11-30        off         56
+  status_budget              33  2026-11-29        off        140
+  retry_table_slots                            1048576   16777216  eth0 at 1 Gbit/s, 128 MiB
+
+$ sudo xdp-loader tune --apply && sudo systemctl reload minecraft-xdp
+```
+
+A full example for a Java + Bedrock + NetherNet entry node:
+[`deploy/config.edge.toml`](deploy/config.edge.toml).
 </details>
 
 ## Under attack
@@ -326,6 +343,27 @@ xdp-loader deny -c /etc/minecraft-xdp/config.toml add 198.51.100.0/24          #
 xdp-loader deny -c /etc/minecraft-xdp/config.toml list
 xdp-loader deny -c /etc/minecraft-xdp/config.toml del 198.51.100.0/24
 echo 203.0.113.8 | xdp-loader deny -c /etc/minecraft-xdp/config.toml add -     # from an anti-cheat or a log watcher
+```
+
+**Watching it live:** `sudo xdp-loader top` shows the running filter,
+refreshed every second: players, packets in and dropped, why packets are
+dropped, whether the challenge is armed, and the new connections, logins,
+pings and sessions against their budgets. It reads the counters straight
+from the kernel, so it needs `[metrics] enabled = true` but no `addr`.
+
+```
+minecraft-xdp-guard 1.0.5 top · eth0 driver · program 1433       21:14:07
+players  412 java · 57 bedrock · 9 nethernet · 130 voice
+FLOOD for 2 min 13 s · challenge armed
+
+packets/s                now         max   last 60 s
+  incoming         1 487 012   1 490 233   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▅██████████████████████
+  dropped          1 486 590   1 489 817   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▅██████████████████████
+  passed                 422
+
+dropped/s by reason
+  challenge            1 401 377  ████████████████████████████████████████
+  unknown tcp             85 213  ██
 ```
 
 **Monitoring:** with `[metrics] enabled = true` and an `addr` the loader

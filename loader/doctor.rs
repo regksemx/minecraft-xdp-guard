@@ -10,7 +10,8 @@ use anyhow::Result;
 use colored::Colorize;
 
 use crate::config::{Config, Ipv6Mode};
-use crate::{deny, ebpf, telemetry};
+use crate::peaks::History;
+use crate::{deny, ebpf, telemetry, tune};
 
 const USAGE: &str = "\
 Usage: xdp-loader doctor [-c <FILE>]
@@ -80,12 +81,7 @@ pub fn run(args: &[String]) -> Result<bool> {
             _ => anyhow::bail!("unexpected argument '{arg}'\n\n{USAGE}"),
         }
     }
-    let config_path = config_path.or_else(|| {
-        ["/etc/minecraft-xdp/config.toml", "config.toml"]
-            .into_iter()
-            .find(|p| Path::new(p).exists())
-            .map(String::from)
-    });
+    let config_path = crate::config::locate(config_path);
 
     println!("minecraft-xdp-guard {} doctor", env!("CARGO_PKG_VERSION"));
     let mut r = Report::default();
@@ -156,19 +152,7 @@ pub fn run(args: &[String]) -> Result<bool> {
 
     // the running filter
     let state_dir = ebpf::state_dir(&config);
-    let interfaces: Vec<String> = std::fs::read_dir(&state_dir)
-        .map(|dir| {
-            dir.filter_map(|e| {
-                e.ok()?
-                    .file_name()
-                    .into_string()
-                    .ok()?
-                    .strip_prefix("link-")
-                    .map(String::from)
-            })
-            .collect()
-        })
-        .unwrap_or_default();
+    let interfaces = ebpf::attached_interfaces(&config);
     if interfaces.is_empty() {
         r.warn(
             "the filter is not attached anywhere (no pinned attachment)",
@@ -274,6 +258,7 @@ pub fn run(args: &[String]) -> Result<bool> {
     }
     if config.metrics.enabled {
         r.ok("metrics on: flood reports in the log, packet counts in the stats");
+        check_budgets(&mut r, &config, config_path.as_deref());
     } else {
         r.warn(
             "metrics off: no flood reports in the log",
@@ -293,6 +278,51 @@ pub fn run(args: &[String]) -> Result<bool> {
         );
     }
     Ok(!r.failed)
+}
+
+/// The budgets against the traffic peaks the loader recorded.
+fn check_budgets(r: &mut Report, config: &Config, config_path: Option<&str>) {
+    let history = History::load(&History::path(Path::new(
+        config_path.unwrap_or("config.toml"),
+    )));
+    let cpus = aya::util::nr_cpus().map_or(1, |n| n.get() as u64);
+    let a = tune::analyse(config, &history, 14, cpus);
+    if a.quiet_secs < tune::MIN_QUIET_SECS {
+        r.ok(format!(
+            "collecting traffic peaks for xdp-loader tune: {} so far",
+            tune::duration(a.quiet_secs)
+        ));
+        return;
+    }
+    let tight: Vec<&str> = a
+        .rows
+        .iter()
+        .filter(|row| row.tight())
+        .map(|row| row.budget.key())
+        .collect();
+    if !tight.is_empty() {
+        r.warn(
+            format!(
+                "{} too close to the peaks of the last {} days: newcomers may be held back",
+                tight.join(", "),
+                a.days
+            ),
+            "xdp-loader tune",
+        );
+    } else if a.rows.iter().all(|row| row.current == 0) {
+        r.warn(
+            "no [attack] budgets: bots with real IPs are only held back per IP",
+            format!(
+                "xdp-loader tune suggests them from {} days of traffic",
+                a.days
+            ),
+        );
+    } else {
+        r.ok(format!(
+            "the budgets fit the peaks of the last {} days",
+            a.days
+        ));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -400,7 +430,7 @@ impl Protected {
 }
 
 /// `driver` or `skb` from `ip link`, `None` without an XDP program.
-fn attached_mode(interface: &str) -> Option<String> {
+pub(crate) fn attached_mode(interface: &str) -> Option<String> {
     let out = Command::new("ip")
         .args(["link", "show", "dev", interface])
         .output()

@@ -237,6 +237,8 @@ fi
 echo "  Config:  $CONF, then: systemctl reload minecraft-xdp"
 echo "  Logs:    journalctl -u minecraft-xdp, $LOG_DIR/xdp-loader.log"
 echo "  Check:   sudo xdp-loader doctor"
+echo "  Watch:   sudo xdp-loader top"
+echo "  Tune:    sudo xdp-loader tune, after a few days: attack budgets from your own traffic"
 echo "  Undo:    curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | sudo bash -s -- --uninstall"
 [ "$fresh" = 1 ] && [ -z "$hosts" ] && echo "  ${Y}Tip:${N} set [java] hosts to the names players use: attacks on the bare IP stop at the filter."
 exit 0

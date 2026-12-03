@@ -110,11 +110,7 @@ pub fn start(
         config.telemetry.interval_secs / 60
     );
 
-    let id_path = config_path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
-        .join(ID_FILE);
+    let id_path = crate::config::beside(config_path, ID_FILE);
     let reporter = Reporter {
         id: instance_id(&id_path),
         endpoint: config.telemetry.endpoint.clone(),
@@ -303,7 +299,7 @@ fn random_id() -> String {
 }
 
 /// `bpf_ktime_get_ns()` of the program: CLOCK_MONOTONIC.
-fn monotonic_ns() -> u64 {
+pub(crate) fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

@@ -1,6 +1,7 @@
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use aya::maps::{MapData, PerCpuArray};
@@ -9,6 +10,7 @@ use log::{debug, error, info, warn};
 use prometheus::{Encoder, IntCounter, TextEncoder, register_int_counter};
 
 use crate::config::Config;
+use crate::peaks::{self, History, Recorder};
 use crate::shutdown::Shutdown;
 
 /// Defines the userspace mirror of `enum stat_id` (see xdp/stats.h) together
@@ -120,9 +122,39 @@ impl Statistics {
         }
     }
 
-    fn get(&self, stat: Stat) -> u64 {
+    pub fn get(&self, stat: Stat) -> u64 {
         self.counters[stat as usize]
     }
+
+    /// The totals of `self` minus those of `earlier`, as rates over `secs`
+    /// seconds; a counter that went back (a new program) counts as 0.
+    pub fn rates_since(&self, earlier: &Statistics, secs: f64) -> Statistics {
+        let mut rates = Statistics::default();
+        for ((rate, now), then) in rates
+            .counters
+            .iter_mut()
+            .zip(self.counters)
+            .zip(earlier.counters)
+        {
+            *rate = (now.saturating_sub(then) as f64 / secs).round() as u64;
+        }
+        rates
+    }
+
+    #[cfg(test)]
+    pub fn set(&mut self, stat: Stat, value: u64) {
+        self.counters[stat as usize] = value;
+    }
+}
+
+/// Sums the per-cpu slots of a stats map.
+pub fn sum(stats: &PerCpuArray<MapData, Statistics>) -> Result<Statistics, aya::maps::MapError> {
+    let per_cpu = stats.get(&0, 0)?;
+    let mut total = Statistics::default();
+    for cpu_stats in per_cpu.iter() {
+        total.add(cpu_stats);
+    }
+    Ok(total)
 }
 
 struct Counters {
@@ -154,7 +186,35 @@ impl Counters {
 static COUNTERS: LazyLock<Counters> = LazyLock::new(Counters::new);
 
 /// Dropped packets per second from which on the log reports a flood.
-const FLOOD_LOG_PPS: u64 = 1000;
+pub const FLOOD_LOG_PPS: u64 = 1000;
+
+/// Counters of dropped packets and what to call them, for the flood
+/// reports in the log and `xdp-loader top`.
+pub const DROP_REASONS: [(Stat, &str); 23] = [
+    (Stat::ChallengeDropped, "challenge"),
+    (Stat::TcpUntracked, "unknown tcp"),
+    (Stat::UdpUntracked, "unknown udp"),
+    (Stat::SynThrottled, "syn per ip"),
+    (Stat::TcpBudgetDropped, "tcp budget"),
+    (Stat::UdpBudgetDropped, "udp budget"),
+    (Stat::StatusThrottled, "status per ip"),
+    (Stat::PingThrottled, "ping per ip"),
+    (Stat::UdpOpenThrottled, "sessions per ip"),
+    (Stat::JavaInvalid, "invalid java"),
+    (Stat::JavaBadHost, "bad host"),
+    (Stat::RaknetInvalid, "invalid raknet"),
+    (Stat::IceInvalid, "invalid ice"),
+    (Stat::GuardInvalid, "invalid guard"),
+    (Stat::UdpguardInvalid, "invalid udp guard"),
+    (Stat::VoiceInvalid, "invalid voice"),
+    (Stat::TcpBypass, "tcp flags"),
+    (Stat::TcpRateLimited, "tcp flow rate"),
+    (Stat::UdpRateLimited, "udp flow rate"),
+    (Stat::Denylist, "deny list"),
+    (Stat::Ipv6Dropped, "ipv6"),
+    (Stat::FragmentDropped, "fragments"),
+    (Stat::Malformed, "malformed"),
+];
 
 /// Reports the start, the course and the end of a flood in the log, so an
 /// attack is visible without a metrics stack.
@@ -172,35 +232,11 @@ impl FloodLog {
 
         if dropped >= FLOOD_LOG_PPS {
             // the reasons that explain most of the drops, biggest first
-            let mut reasons: Vec<(u64, &str)> = [
-                (Stat::ChallengeDropped, "challenge"),
-                (Stat::TcpUntracked, "unknown tcp"),
-                (Stat::UdpUntracked, "unknown udp"),
-                (Stat::SynThrottled, "syn per ip"),
-                (Stat::TcpBudgetDropped, "tcp budget"),
-                (Stat::UdpBudgetDropped, "udp budget"),
-                (Stat::StatusThrottled, "status per ip"),
-                (Stat::PingThrottled, "ping per ip"),
-                (Stat::UdpOpenThrottled, "sessions per ip"),
-                (Stat::JavaInvalid, "invalid java"),
-                (Stat::JavaBadHost, "bad host"),
-                (Stat::RaknetInvalid, "invalid raknet"),
-                (Stat::IceInvalid, "invalid ice"),
-                (Stat::GuardInvalid, "invalid guard"),
-                (Stat::UdpguardInvalid, "invalid udp guard"),
-                (Stat::VoiceInvalid, "invalid voice"),
-                (Stat::TcpBypass, "tcp flags"),
-                (Stat::TcpRateLimited, "tcp flow rate"),
-                (Stat::UdpRateLimited, "udp flow rate"),
-                (Stat::Denylist, "deny list"),
-                (Stat::Ipv6Dropped, "ipv6"),
-                (Stat::FragmentDropped, "fragments"),
-                (Stat::Malformed, "malformed"),
-            ]
-            .into_iter()
-            .map(|(stat, name)| (rate(stat), name))
-            .filter(|(pps, _)| *pps > 0)
-            .collect();
+            let mut reasons: Vec<(u64, &str)> = DROP_REASONS
+                .into_iter()
+                .map(|(stat, name)| (rate(stat), name))
+                .filter(|(pps, _)| *pps > 0)
+                .collect();
             reasons.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
             let reasons = reasons
                 .iter()
@@ -236,9 +272,13 @@ pub static LATEST_TOTALS: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mute
 /// Starts the metrics machinery if enabled in the config: takes ownership of
 /// the stats map, spawns the polling thread and (when an address is
 /// configured) the HTTP endpoint. Returns the polling thread's handle.
+/// The counters are sampled every second for the traffic peaks of
+/// `xdp-loader tune`, kept next to `config_path`, and published every
+/// `poll_secs`.
 pub fn start(
     ebpf: &mut Ebpf,
     config: &Config,
+    config_path: &Path,
     shutdown: &Arc<Shutdown>,
 ) -> Result<Option<JoinHandle<()>>> {
     if !config.metrics.enabled {
@@ -256,45 +296,57 @@ pub fn start(
     }
 
     let poll_interval = Duration::from_secs(config.metrics.poll_secs);
+    let recorder = Recorder::new(History::path(config_path));
     let shutdown = shutdown.clone();
     let handle = thread::Builder::new()
         .name("track-stats".into())
-        .spawn(move || poll_loop(stats, shutdown, poll_interval))?;
+        .spawn(move || poll_loop(stats, shutdown, poll_interval, recorder))?;
     Ok(Some(handle))
 }
 
-/// Sums the per-cpu slices of the stats map and publishes the totals every
-/// `poll_interval` until shutdown ends the loop. Read errors are logged and
-/// retried next interval: metrics are auxiliary and must never take down the
-/// filter itself.
+/// How often the counters are sampled for the traffic peaks.
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Sums the per-cpu slices of the stats map every second for the traffic
+/// peaks, and publishes the totals every `poll_interval`, until shutdown
+/// ends the loop. Read errors are logged and retried: metrics are
+/// auxiliary and must never take down the filter itself.
 fn poll_loop(
     stats: PerCpuArray<MapData, Statistics>,
     shutdown: Arc<Shutdown>,
     poll_interval: Duration,
+    mut recorder: Recorder,
 ) {
     let mut flood_log = FloodLog::default();
+    let mut next_publish = Instant::now();
+    let mut failing = false;
     loop {
-        match stats.get(&0, 0) {
-            Ok(per_cpu) => {
-                let mut total = Statistics::default();
-                for cpu_stats in per_cpu.iter() {
-                    total.add(cpu_stats);
+        match sum(&stats) {
+            Ok(total) => {
+                failing = false;
+                let now = Instant::now();
+                recorder.sample(&total, now, &peaks::today());
+                if now >= next_publish {
+                    next_publish = now + poll_interval;
+                    debug!("Stats: {total:?}");
+                    COUNTERS.publish(&total);
+                    if let Ok(mut latest) = LATEST_TOTALS.lock() {
+                        *latest = Some((
+                            total.get(Stat::IncomingPackets),
+                            total.get(Stat::DroppedPackets),
+                        ));
+                    }
+                    flood_log.update(&total, poll_interval);
                 }
-                debug!("Stats: {total:?}");
-                COUNTERS.publish(&total);
-                if let Ok(mut latest) = LATEST_TOTALS.lock() {
-                    *latest = Some((
-                        total.get(Stat::IncomingPackets),
-                        total.get(Stat::DroppedPackets),
-                    ));
-                }
-                flood_log.update(&total, poll_interval);
             }
-            Err(e) => {
-                error!("Failed to read stats map (retrying next interval): {e}");
+            Err(e) if !failing => {
+                failing = true;
+                error!("Failed to read stats map (retrying): {e}");
             }
+            Err(_) => {}
         }
-        if !shutdown.sleep(poll_interval) {
+        if !shutdown.sleep(SAMPLE_INTERVAL) {
+            recorder.save();
             return;
         }
     }
