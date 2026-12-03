@@ -71,6 +71,8 @@ enum stat_id
     STAT_VOICE_INVALID,     // datagrams that are not voice chat packets
     STAT_VOICE_PING,        // unauthenticated voice chat pings passed
 
+    STAT_JAVA_NAMES_THROTTLED, // logins with a new name from an ip above NAMES_PER_IP
+
     STAT_COUNT
 };
 

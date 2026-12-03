@@ -75,6 +75,18 @@ unknown IPs are challenged, and `udp_flow_pps` caps each session.
 | `udp_sessions_per_ip` | 8 | New Bedrock / NetherNet sessions. |
 | `tcp_idle_secs`, `udp_idle_secs` | 60, 30 | A verified connection is forgotten after this long without packets. |
 | `tcp_flow_pps`, `udp_flow_pps` | 0 | Packets per second of one verified connection (0 = unlimited). |
+| `names_per_ip` | 5 | Different Java login names per IP within `names_window_secs` (0 = off, at most 8). |
+| `names_window_secs` | 60 | Window of `names_per_ip`. |
+| `names_block_secs` | 600 | An IP that tries one name too many may not bring new names for this long. |
+
+`names_per_ip` is aimed at bot waves that share a few hundred proxy
+addresses and log in under a new random name every time. Names compare
+without case, a name the IP already used always gets in again (reconnects,
+the block), and proven players are counted as well: a bot that idles in the
+lobby long enough earns that mark. Refused logins show up as
+`minecraft_login_names_throttled`. Many players behind one address (a school,
+a LAN party, carrier-grade NAT) can hit the limit when they join within the
+same minute; raise it or put the address on the allow list.
 
 **`[attack]`** — behavior during floods (totals per second, split over the cpus)
 
@@ -117,6 +129,25 @@ address has open (IPv6 ones within a second), and survives a restart of the
 loader. `add -` reads
 addresses from stdin, which makes it easy to feed from an anti-cheat or a
 log watcher.
+
+`deny_urls` are lists the loader fetches into the deny list itself, on start
+and every `refresh_hours` (6): one address or network per line, `addr:port`
+lines of proxy lists count as the address, `#` and `;` start comments. Each
+entry is banned for three refresh periods, so an address that drops off a
+list is let go by itself and a list that is down for a while keeps working.
+At most 50000 entries are used. Bans set with `xdp-loader deny add` without
+`--ttl` and those of the config file are not touched.
+
+```toml
+[lists]
+# open SOCKS proxies seen in the last 30 days: a favourite of bot waves
+deny_urls = ["https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/socks_proxy_30d.ipset"]
+```
+
+During one real bot wave every address it came from was on this list,
+against 2 of 3758 player addresses that day. Broad lists such as
+`firehol_proxies` (millions of entries, many of them home connections) catch
+players too and do not fit anyway.
 
 **`[xdp]`** — attachment, state and table sizes
 

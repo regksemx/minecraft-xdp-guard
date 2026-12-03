@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from harness import CLIENT_IP6, SERVER_IP6, SRV, STATE_DIR, Client, Loader, check, in_ns, setup, summary, teardown
+from harness import CLIENT_IP, CLIENT_IP6, SERVER_IP6, SRV, STATE_DIR, Client, Loader, check, in_ns, setup, summary, teardown
 
 CONFIG = """
 [java]
@@ -59,6 +59,7 @@ good_after_secs = 0
 [lists]
 allow = {allow}
 deny = {deny}
+deny_urls = {deny_urls}
 
 [xdp]
 mode = "skb"
@@ -78,7 +79,7 @@ level = "info"
 """
 
 
-DEFAULTS = {"challenge": "auto", "adopt": "off", "syn_per_ip": 100, "allow": [], "deny": [], "pong_from": "",
+DEFAULTS = {"challenge": "auto", "adopt": "off", "syn_per_ip": 100, "allow": [], "deny": [], "deny_urls": [], "pong_from": "",
             "ipv6": "drop"}
 
 
@@ -199,7 +200,7 @@ def main():
     check("tune --apply waits for a day of peaks", apply.returncode == 2 and "waits for at least" in output, output)
     client.expect(f"echo {java}", "ok")                                # no filter in between
     output = loader.start(**DEFAULTS)
-    check("pinned maps are reused", output.count("Reusing pinned map") == 7, output)
+    check("pinned maps are reused", output.count("Reusing pinned map") == 8, output)
     client.expect(f"echo {java}", "ok")
     client.expect(f"echo {java_split}", "ok")
     client.expect(f"rak_data {raknet}", "ok")
@@ -212,7 +213,7 @@ def main():
     loader.stop()
     output = loader.start(reset=True, **{**DEFAULTS, "adopt": "socket"})
     # connections and known ips are forgotten, the deny list is not
-    check("state was reset", output.count("Removed pinned map") == 5 and output.count("Reusing pinned map") == 2,
+    check("state was reset", output.count("Removed pinned map") == 6 and output.count("Reusing pinned map") == 2,
           output)
     client.expect(f"echo {java}", "ok")
     client.expect(f"rak_data {raknet}", "ok")
@@ -453,10 +454,29 @@ def main():
     client6.expect("rak_stray", "ok")                                  # not inspected at all
     client.expect("rak_stray", "timeout")
 
+    # deny lists fetched from a URL, banned with a lifetime
+    loader.stop()
+    with open(os.path.join(workdir, "proxies.txt"), "w") as f:
+        f.write(f"# open proxies\n{CLIENT_IP}:1080\n198.51.100.0/24 ; a network\nnot-an-address\n")
+    http = in_ns(SRV, ["python3", "-m", "http.server", "-b", "127.0.0.1", "-d", workdir, "8099"],
+                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    loader.start(**{**DEFAULTS, "deny_urls": ["http://127.0.0.1:8099/proxies.txt"]})
+    time.sleep(1)                                                      # fetched by a thread after the start
+    client.expect("java_login Steve mc.e2e.test", "timeout")
+    output = loader.deny("list")
+    check("the fetched list is banned", f"{CLIENT_IP}/32" in output and "198.51.100.0/24" in output
+          and "s left" in output, output)
+    check("the fetch is logged", "2 entries, 2 new, 1 lines skipped" in loader.output(), loader.output())
+    http.kill()
+    check("del lifts fetched bans", "removed 2" in loader.deny("del", CLIENT_IP, "198.51.100.0/24"))
+    client.expect("java_login Steve mc.e2e.test", "ok")
+
     loader.stop()
     check("stop detaches the filter", Loader.detached())
     check("state is kept after exit", sorted(os.listdir(os.path.join(STATE_DIR, "v1"))) ==
-          ["deny_v4", "deny_v6", "ip_table", "pending_tcp", "pending_udp", "verified_tcp", "verified_udp"])
+          ["deny_v4", "deny_v6", "ip_table", "name_table", "pending_tcp", "pending_udp", "verified_tcp",
+           "verified_udp"])
     prober.close()
     client6.close()
 

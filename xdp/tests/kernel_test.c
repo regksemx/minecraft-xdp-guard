@@ -524,6 +524,9 @@ static void all_features(struct minecraft_filter *s)
     s->rodata->STATUS_HITS = 10;
     s->rodata->STATUS_BUDGET = 100;
     s->rodata->LOGIN_BUDGET = 100;
+    s->rodata->NAMES_PER_IP = 8;
+    s->rodata->NAMES_WINDOW_NS = 60 * SEC;
+    s->rodata->NAMES_BLOCK_NS = 600 * SEC;
     s->rodata->SYN_HITS = 10;
     s->rodata->SYN_BUDGET = 1000;
     s->rodata->TCP_FLOW_PPS = 3000;
@@ -860,6 +863,69 @@ static void test_per_ip_limits(void)
     PASSES(tcp_to(CLIENT_IP, 5003, JAVA_PORT, 1000, TCP_SYN, NULL, 0));
     PASSES(udp_to(CLIENT_IP, 6002, RAKNET_PORT, ping.b, ping.n));
     PASSES(udp_to(CLIENT_IP, 6002, RAKNET_PORT, ocr1.b, ocr1.n));
+}
+
+static void with_name_limit(struct minecraft_filter *s)
+{
+    s->rodata->NAMES_PER_IP = 2;
+    s->rodata->NAMES_WINDOW_NS = 1 * SEC;
+    s->rodata->NAMES_BLOCK_NS = 1500000000ULL; // 1.5 s
+    s->rodata->GOOD_AFTER_NS = 1 * SEC;
+    s->rodata->GOOD_TTL_NS = 60 * SEC;
+}
+
+// a fresh connection that logs in as `name`; returns the verdict on the login
+static int login_as(__u32 ip, __u16 port, const char *name)
+{
+    const struct bytes handshake = mc_handshake("mc.example.com", INTENT_LOGIN);
+    const struct bytes login = mc_login(name);
+    tcp_handshake(ip, port, JAVA_PORT, 1000);
+    PASSES(tcp_data(ip, port, JAVA_PORT, 1001, &handshake));
+    return run(tcp_data(ip, port, JAVA_PORT, 1001 + handshake.n, &login));
+}
+
+// bots behind a few addresses: every login brings a new random name
+static void test_names_per_ip(void)
+{
+    LOAD_OR_RETURN(with_name_limit);
+
+    // two names per window; the same name again (any case) is not a new one
+    CHECK(login_as(CLIENT_IP, 5000, "Steve") == XDP_PASS);
+    CHECK(login_as(CLIENT_IP, 5001, "steve") == XDP_PASS);
+    CHECK(login_as(CLIENT_IP, 5002, "Alex") == XDP_PASS);
+    // a third one is refused, and so is its retransmit
+    CHECK(login_as(CLIENT_IP, 5003, "tg_ebashft_qpeis") == XDP_DROP);
+    const struct bytes handshake = mc_handshake("mc.example.com", INTENT_LOGIN);
+    const struct bytes bot = mc_login("tg_ebashft_qpeis");
+    DROPS(tcp_data(CLIENT_IP, 5003, JAVA_PORT, 1001 + handshake.n, &bot));
+    CHECK(stat(STAT_JAVA_NAMES_THROTTLED) == 1);
+
+    // names the address already used still get in, other addresses are not affected
+    CHECK(login_as(CLIENT_IP, 5004, "Alex") == XDP_PASS);
+    CHECK(login_as(CLIENT_IP + 1, 5000, "tg_ebashft_qpeis") == XDP_PASS);
+
+    // the block outlasts the window ...
+    sleep_ms(1100);
+    CHECK(login_as(CLIENT_IP, 5005, "Notch") == XDP_DROP);
+    CHECK(login_as(CLIENT_IP, 5006, "Steve") == XDP_PASS);
+    CHECK(stat(STAT_JAVA_NAMES_THROTTLED) == 2);
+    // ... and ends on its own
+    sleep_ms(500);
+    CHECK(login_as(CLIENT_IP, 5007, "Notch") == XDP_PASS);
+}
+
+// a bot that idled long enough to be a proven player is still counted
+static void test_names_per_ip_proven_player(void)
+{
+    LOAD_OR_RETURN(with_name_limit);
+    const __u32 seq = java_login(CLIENT_IP, 4000, 1, 1);
+    sleep_ms(1100);
+    PASSES(tcp_to(CLIENT_IP, 4000, JAVA_PORT, seq, TCP_ACK, NULL, 0));
+    CHECK(stat(STAT_GOOD_IP) == 1);
+
+    CHECK(login_as(CLIENT_IP, 5000, "Bot1") == XDP_PASS);
+    CHECK(login_as(CLIENT_IP, 5001, "Bot2") == XDP_PASS);
+    CHECK(login_as(CLIENT_IP, 5002, "Bot3") == XDP_DROP);
 }
 
 static void with_challenge_always(struct minecraft_filter *s)
@@ -2142,6 +2208,8 @@ int main(int argc, char **argv)
     test_ipv6_inspect();
     test_ipv6_limits_and_lists();
     test_ban_cuts_open_flows();
+    test_names_per_ip();
+    test_names_per_ip_proven_player();
     test_ipv6_challenge();
     test_ipv6_adopt_socket();
     test_voice();

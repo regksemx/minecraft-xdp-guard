@@ -302,6 +302,7 @@ tables.
 |---|:---:|:---:|
 | Java handshake / status / login inspection | ✅ | ✅ |
 | SYN throttle per IP | ✅ | ✅ plus status, ping and session limits |
+| Different login names per IP (bots on proxy addresses) | | ✅ |
 | Host name filter (`play.example.com`, `*.example.com`) | | ✅ |
 | Bedrock RakNet, pings answered by the filter | | ✅ |
 | Bedrock NetherNet (WebRTC data channels, signaling) | | ✅ |
@@ -344,6 +345,10 @@ xdp-loader deny -c /etc/minecraft-xdp/config.toml list
 xdp-loader deny -c /etc/minecraft-xdp/config.toml del 198.51.100.0/24
 echo 203.0.113.8 | xdp-loader deny -c /etc/minecraft-xdp/config.toml add -     # from an anti-cheat or a log watcher
 ```
+
+Public lists of open proxies, where bot waves rent their addresses, can be
+fetched by the loader itself and stay current: `[lists] deny_urls`, see
+[docs/configuration.md](docs/configuration.md).
 
 **Watching it live:** `sudo xdp-loader top` shows the running filter,
 refreshed every second: players, packets in and dropped, why packets are
@@ -450,8 +455,19 @@ several times slower per packet, still plenty for a 1 Gbit/s port.
 <summary><b>Bots with real IPs still get in</b></summary>
 
 They have to: a bot with a real address and a valid login looks like a
-player. The per-IP limits and the login budget slow them down; telling them
-apart is the job of a limbo / anti-bot plugin behind the filter.
+player. What the filter can see is the name it logs in with. Bot waves rent
+a few hundred proxy addresses and log in from each of them again and again,
+under a new random name every time, while a player keeps his name. So an
+address may bring at most `names_per_ip` different names (5) per
+`names_window_secs` (60); the next new name is refused and the address may
+not bring new names for `names_block_secs` (600). Names the address already
+used still get in. That stops the addresses that send 8 to 10 bots a minute.
+
+Bots on open proxies do not get that far: the loader can keep public proxy
+lists in the deny list (`[lists] deny_urls`). In one real wave every address
+was on such a list. Bots that come one or two per home address are left to a
+limbo / anti-bot plugin behind the filter; the per-IP limits and the login
+budget slow them down.
 </details>
 
 <details>

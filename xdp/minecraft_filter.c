@@ -136,6 +136,15 @@ struct
     __type(value, struct ip_state);
 } ip_table SEC(".maps");
 
+// login names per source ip, see struct name_state
+struct
+{
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __u32);
+    __type(value, struct name_state);
+} name_table SEC(".maps");
+
 // retransmit challenge, see retry_table_check() in common.h
 struct
 {
@@ -656,6 +665,75 @@ __noinline __u64 handshake_host_hash(struct xdp_md *ctx, __u32 offset, __u32 hos
     return hash ? hash : 1;
 }
 
+// deepest frame offset a login name may start at (see login_name_hash)
+#define MAX_NAME_OFFSET 4096
+
+/*
+ * Hashes the user name of a login packet for NAMES_PER_IP, see
+ * hash_login_name(). Global for the same reason as handshake_host_hash().
+ * Returns 0 if the name can not be read, the caller lets such a login pass:
+ * the packet itself was valid.
+ */
+__noinline __u32 login_name_hash(struct xdp_md *ctx, __u32 offset, __u32 name_len)
+{
+    const void *data = (const void *)(long)ctx->data;
+    const void *data_end = (const void *)(long)ctx->data_end;
+    if (offset > MAX_NAME_OFFSET)
+    {
+        return 0;
+    }
+    return hash_login_name((const __u8 *)data + offset, name_len, data_end, data_end);
+}
+
+/*
+ * NAMES_PER_IP: returns 1 if a login under this name may pass. A name the
+ * ip already used in this window always passes; a new one only while the
+ * ip is below the limit. The first new name above it blocks new names from
+ * the ip for NAMES_BLOCK_NS.
+ */
+static __always_inline __u8 login_name_allowed(const struct packet *p, const __u32 hash)
+{
+    struct name_state *names = bpf_map_lookup_elem(&name_table, &p->ip_key);
+    if (!names)
+    {
+        struct name_state fresh = {.window_start = p->now, .count = 1};
+        fresh.hashes[0] = hash;
+        if (bpf_map_update_elem(&name_table, &p->ip_key, &fresh, BPF_ANY) < 0)
+        {
+            count_stat(p->stats, STAT_TABLE_FULL, 1);
+        }
+        return 1;
+    }
+
+    for (__u32 i = 0; i < NAMES_MAX; i++)
+    {
+        if (i < names->count && names->hashes[i] == hash)
+        {
+            return 1;
+        }
+    }
+    if (names->blocked_until > p->now)
+    {
+        return 0;
+    }
+    if (elapsed(p->now, names->window_start) >= NAMES_WINDOW_NS)
+    {
+        names->window_start = p->now;
+        names->count = 0;
+        __builtin_memset(names->hashes, 0, sizeof(names->hashes));
+    }
+    // not atomic on purpose: racing cpus can only lose single names
+    const __u32 count = names->count;
+    if (count >= NAMES_PER_IP || count >= NAMES_MAX)
+    {
+        names->blocked_until = p->now + NAMES_BLOCK_NS;
+        return 0;
+    }
+    names->hashes[count & (NAMES_MAX - 1)] = hash;
+    names->count = count + 1;
+    return 1;
+}
+
 // flag combinations that never occur on legitimate client traffic
 static __always_inline __u8 detect_tcp_bypass(const struct tcphdr *tcp)
 {
@@ -987,10 +1065,21 @@ static __always_inline __u32 handle_tcp(struct packet *p, const struct tcphdr *t
         if (state == AWAIT_LOGIN)
         read_login:
         {
-            if (!inspect_login_packet(tcp_payload, tcp_payload_end, p->data_end, initial_state->protocol))
+            const __u8 *name = tcp_payload;
+            __u32 name_len = 0;
+            if (!inspect_login_packet(tcp_payload, tcp_payload_end, p->data_end, initial_state->protocol, &name, &name_len))
             {
                 count_stat(p->stats, STAT_JAVA_INVALID, 1);
                 goto drop;
+            }
+            if (NAMES_PER_IP)
+            {
+                const __u32 name_hash = login_name_hash(p->ctx, (__u32)(name - (const __u8 *)p->data), name_len);
+                if (name_hash && !login_name_allowed(p, name_hash))
+                {
+                    count_stat(p->stats, STAT_JAVA_NAMES_THROTTLED, 1);
+                    goto drop_connection;
+                }
             }
             // tracking ends here, no need to update the expected sequence
             if (!verify_flow(p, &verified_tcp, FLOW_JAVA))

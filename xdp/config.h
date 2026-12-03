@@ -48,6 +48,9 @@ volatile const __s32 JAVA_PROTO_MAX = 0;   // highest protocol version allowed t
 volatile const __u32 STATUS_HITS = 0;      // status (server list) requests per ip
 volatile const __u32 STATUS_BUDGET = 0;    // status requests per cpu
 volatile const __u32 LOGIN_BUDGET = 0;     // login attempts per cpu
+volatile const __u32 NAMES_PER_IP = 0;     // distinct login names per ip and NAMES_WINDOW_NS, 0 = unlimited (max NAMES_MAX)
+volatile const __u64 NAMES_WINDOW_NS = 0;  // window of NAMES_PER_IP
+volatile const __u64 NAMES_BLOCK_NS = 0;   // an ip above NAMES_PER_IP may not bring new names for this long
 
 /* --- generic TCP guard (e.g. NetherNet signaling) ---------------------- */
 volatile const __u32 GUARD_START_PORT = 0; // 0 = off

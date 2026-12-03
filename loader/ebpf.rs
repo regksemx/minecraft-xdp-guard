@@ -39,7 +39,7 @@ struct StateMap {
 /// The maps that are pinned while the loader runs: verified flows, what is
 /// known about source ips and the deny list. Pinning lets them outlive a
 /// restart and lets `xdp-loader deny` reach them. Sizes mirror xdp/common.h.
-fn state_maps(config: &Config) -> [StateMap; 7] {
+fn state_maps(config: &Config) -> [StateMap; 8] {
     [
         StateMap {
             name: "deny_v6",
@@ -85,6 +85,14 @@ fn state_maps(config: &Config) -> [StateMap; 7] {
             key_size: 4,
             value_size: 32,
             max_entries: config.xdp.max_tracked_ips,
+        },
+        // login names per ip: a reload during a bot wave keeps its blocks.
+        // The capacity is fixed in xdp/minecraft_filter.c
+        StateMap {
+            name: "name_table",
+            key_size: 4,
+            value_size: 56,
+            max_entries: 65536,
         },
     ]
 }
@@ -439,6 +447,9 @@ fn load(config: &Config, use_state: bool) -> Result<Loaded> {
     let status_hits = limits.status_per_ip;
     let status_budget = per_cpu(attack.status_budget, cpus);
     let login_budget = per_cpu(attack.login_budget, cpus);
+    let names_per_ip = limits.names_per_ip;
+    let names_window_ns = limits.names_window_secs * NSEC_PER_SEC;
+    let names_block_ns = limits.names_block_secs * NSEC_PER_SEC;
 
     let guard_start_port = u32::from(guard.start_port);
     let guard_end_port = u32::from(guard.end_port);
@@ -532,6 +543,9 @@ fn load(config: &Config, use_state: bool) -> Result<Loaded> {
         .override_global("STATUS_HITS", &status_hits, true)
         .override_global("STATUS_BUDGET", &status_budget, true)
         .override_global("LOGIN_BUDGET", &login_budget, true)
+        .override_global("NAMES_PER_IP", &names_per_ip, true)
+        .override_global("NAMES_WINDOW_NS", &names_window_ns, true)
+        .override_global("NAMES_BLOCK_NS", &names_block_ns, true)
         .override_global("GUARD_START_PORT", &guard_start_port, true)
         .override_global("GUARD_END_PORT", &guard_end_port, true)
         .override_global("GUARD_TLS", &guard_tls, true)

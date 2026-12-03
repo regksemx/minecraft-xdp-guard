@@ -162,6 +162,33 @@ static __always_inline __u8 hash_host(const __u8 *host, const __u32 host_len, co
 }
 
 /*
+ * Hashes a login name for NAMES_PER_IP (32 bit FNV-1a, ASCII folded to
+ * lower case like the server compares names). Never returns 0, which marks
+ * an empty slot of name_state.hashes. Returns 0 only if the name does not
+ * lie inside the packet.
+ */
+static __always_inline __u32 hash_login_name(const __u8 *name, const __u32 name_len, const __u8 *payload_end, const void *data_end)
+{
+    __u32 hash = 0x811C9DC5;
+    for (__u32 i = 0; i < LOGIN_NAME_DATA_MAX; i++)
+    {
+        if (i >= name_len)
+        {
+            break;
+        }
+        const __u8 *byte_ptr = name + i;
+        CHECK_BOUNDS_OR_RETURN(byte_ptr, 1, payload_end, data_end);
+        __u8 c = *byte_ptr;
+        if (c >= 'A' && c <= 'Z')
+        {
+            c |= 0x20;
+        }
+        hash = (hash ^ c) * 0x01000193;
+    }
+    return hash ? hash : 1;
+}
+
+/*
  * Validates the handshake packet and returns the resulting connection state,
  * or 0 if the packet is invalid. A client may append the status request or
  * login packet to the same TCP segment (also seen after retransmissions); in
@@ -272,8 +299,9 @@ static __always_inline __u8 inspect_ping_request(const __u8 *cursor, const __u8 
     return cursor == payload_end;
 }
 
-// returns 1 if the payload is exactly one valid login request packet
-static __always_inline __u8 inspect_login_packet(const __u8 *cursor, const __u8 *payload_end, const void *data_end, const __s32 protocol_version)
+// returns 1 if the payload is exactly one valid login request packet;
+// *name and *name_len locate the user name (set before the rest is checked)
+static __always_inline __u8 inspect_login_packet(const __u8 *cursor, const __u8 *payload_end, const void *data_end, const __s32 protocol_version, const __u8 **name, __u32 *name_len)
 {
     struct varint_value varint;
 
@@ -290,6 +318,8 @@ static __always_inline __u8 inspect_login_packet(const __u8 *cursor, const __u8 
     // username length, then skip the username data
     READ_VARINT_OR_RETURN(varint, cursor, payload_end, data_end, VARINT_SIZE(ONLINE_NAMES ? 16 : LOGIN_NAME_DATA_MAX));
     ASSERT_IN_RANGE_OR_RETURN(varint.value, LOGIN_NAME_DATA_MIN, ONLINE_NAMES ? 16 : LOGIN_NAME_DATA_MAX);
+    *name = cursor;
+    *name_len = (__u32)varint.value;
     SKIP_CHECKED_OR_RETURN(cursor, varint.value, LOGIN_NAME_SKIP_MASK, payload_end, data_end);
 
     // optional chat signing key, 1.19 (759) up to 1.19.3 (761)

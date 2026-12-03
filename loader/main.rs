@@ -2,6 +2,7 @@ mod config;
 mod deny;
 mod doctor;
 mod ebpf;
+mod feeds;
 mod hosts;
 mod logging;
 mod metrics;
@@ -256,6 +257,7 @@ fn serve(
     let stats_thread = metrics::start(&mut filter.ebpf, config, config_path, shutdown)?;
     let pong_thread = pong::start(&mut filter.ebpf, config, shutdown)?;
     let telemetry_thread = telemetry::start(config, config_path, filter.mode, shutdown)?;
+    let feeds_thread = feeds::start(config, shutdown)?;
 
     shutdown.wait();
 
@@ -263,6 +265,7 @@ fn serve(
         ("track-stats", stats_thread),
         ("pong-refresh", pong_thread),
         ("telemetry", telemetry_thread),
+        ("deny-feeds", feeds_thread),
     ] {
         if let Some(handle) = handle {
             handle

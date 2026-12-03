@@ -134,6 +134,15 @@ udp_idle_secs = 30
 tcp_flow_pps = 0
 udp_flow_pps = 0
 
+# Different Java login names per source IP within names_window_secs (0 = off,
+# at most 8). Bots behind a handful of proxy addresses log in under a new
+# random name every time, a player keeps his: a name the IP already used
+# always gets in again, also during an attack and from proven players. An IP
+# that tries one name too many may not bring new names for names_block_secs.
+names_per_ip = 5
+names_window_secs = 60
+names_block_secs = 600
+
 [attack]
 # Retransmit challenge for source IPs the filter has never seen: their first
 # connection attempt is dropped and only its retransmit is let through. Real
@@ -182,6 +191,14 @@ good_ttl_hours = 72
 # Bans can also be added while the filter runs, see `xdp-loader deny --help`.
 allow = []
 deny = []
+# Lists the loader fetches into the deny list on start and every
+# refresh_hours: one address or network per line ("addr:port" works too),
+# comments start with a hash or a semicolon. An entry stays banned for three refresh periods,
+# so an address that drops off a list is let go again by itself. At most
+# 50000 entries are used. Bot waves like to come from open proxies, e.g.
+# "https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/socks_proxy_30d.ipset"
+deny_urls = []
+refresh_hours = 6
 
 [xdp]
 # How the filter attaches to the network interface.
@@ -483,6 +500,12 @@ pub struct LimitsConfig {
     pub tcp_flow_pps: u32,
     /// Maps to `UDP_FLOW_PPS`.
     pub udp_flow_pps: u32,
+    /// Maps to `NAMES_PER_IP`.
+    pub names_per_ip: u32,
+    /// Maps to `NAMES_WINDOW_NS`.
+    pub names_window_secs: u64,
+    /// Maps to `NAMES_BLOCK_NS`.
+    pub names_block_secs: u64,
 }
 
 impl Default for LimitsConfig {
@@ -497,6 +520,9 @@ impl Default for LimitsConfig {
             udp_idle_secs: 30,
             tcp_flow_pps: 0,
             udp_flow_pps: 0,
+            names_per_ip: 5,
+            names_window_secs: 60,
+            names_block_secs: 600,
         }
     }
 }
@@ -566,13 +592,28 @@ impl Default for AttackConfig {
 }
 
 /// `[lists]` — source networks that bypass or never pass the filter.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ListsConfig {
     /// Fills the `allow_v4` map.
     pub allow: Vec<String>,
     /// Fills the `deny_v4` map.
     pub deny: Vec<String>,
+    /// Lists fetched by the loader into the deny maps, see feeds.rs.
+    pub deny_urls: Vec<String>,
+    /// How often they are fetched again.
+    pub refresh_hours: u64,
+}
+
+impl Default for ListsConfig {
+    fn default() -> Self {
+        Self {
+            allow: Vec::new(),
+            deny: Vec::new(),
+            deny_urls: Vec::new(),
+            refresh_hours: 6,
+        }
+    }
 }
 
 /// An IPv4 network of the allow/deny lists.
@@ -996,6 +1037,12 @@ impl Config {
         self.attack.validate()?;
         self.lists.allow_nets().context("[lists] allow")?;
         self.lists.deny_nets().context("[lists] deny")?;
+        for url in &self.lists.deny_urls {
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                bail!("[lists] deny_urls: '{url}' is not an http(s) URL");
+            }
+        }
+        check_range("[lists] refresh_hours", self.lists.refresh_hours, 1, 168)?;
         self.xdp.validate()?;
         self.metrics.validate()?;
         self.telemetry.validate()?;
@@ -1099,7 +1146,21 @@ impl LimitsConfig {
         // the idle check runs on a one second grid, so 1 could expire a
         // connection that is merely between two packets
         check_range("[limits] tcp_idle_secs", self.tcp_idle_secs, 2, 86_400)?;
-        check_range("[limits] udp_idle_secs", self.udp_idle_secs, 2, 86_400)
+        check_range("[limits] udp_idle_secs", self.udp_idle_secs, 2, 86_400)?;
+        // NAMES_MAX in xdp/common.h: the filter remembers that many names per ip
+        check_range("[limits] names_per_ip", u64::from(self.names_per_ip), 0, 8)?;
+        check_range(
+            "[limits] names_window_secs",
+            self.names_window_secs,
+            1,
+            86_400,
+        )?;
+        check_range(
+            "[limits] names_block_secs",
+            self.names_block_secs,
+            0,
+            86_400,
+        )
     }
 }
 

@@ -51,6 +51,10 @@ udp_sessions_per_ip = 8
 # far above what a player sends, far below what hurts the proxy
 tcp_flow_pps = 5000
 udp_flow_pps = 1500
+# bot waves on proxy addresses: a new random name with every login
+names_per_ip = 5
+names_window_secs = 60
+names_block_secs = 600
 
 [attack]
 challenge = "auto"

@@ -198,6 +198,28 @@ impl DenyList {
     }
 }
 
+/// Bans `nets` until the ktime `until` in the deny maps pinned in `dir`
+/// (the deny lists fetched from URLs, see feeds.rs). Bans without an end
+/// (config file, `deny add` without --ttl) are left alone, and bans whose
+/// time is up are cleaned out on the way. Returns how many were set.
+pub fn ban_until(dir: &Path, nets: &[IpNet], until: u64) -> Result<usize> {
+    let mut list = DenyList::open(dir)?;
+    list.remove_expired(monotonic_ns()?);
+    let mut set = 0;
+    for net in nets {
+        let lasting = match net {
+            IpNet::V4(net) => list.v4.get(&net.key(), 0),
+            IpNet::V6(net) => list.v6.get(&net.key(), 0),
+        }
+        .is_ok_and(|current| current <= RUNTIME);
+        if !lasting {
+            list.insert(net, until)?;
+            set += 1;
+        }
+    }
+    Ok(set)
+}
+
 /// Key of the verified flow maps, `struct ipv4_flow_key` in xdp/common.h.
 #[repr(C)]
 #[derive(Clone, Copy)]

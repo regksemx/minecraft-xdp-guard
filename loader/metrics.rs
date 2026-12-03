@@ -94,6 +94,8 @@ statistics! {
     VoiceVerified      => "minecraft_voice_verified", "Voice chat sessions opened";
     VoiceInvalid       => "minecraft_voice_invalid", "Datagrams on the voice chat port that are not voice chat packets";
     VoicePing          => "minecraft_voice_pings", "Unauthenticated voice chat pings passed";
+
+    JavaNamesThrottled => "minecraft_login_names_throttled", "Java logins with a new name from an ip above names_per_ip";
 }
 
 /// Userspace mirror of `struct statistics` (one per-cpu slot of `stats_map`).
@@ -420,7 +422,7 @@ mod tests {
             .collect();
         assert_eq!(c_names, STAT_NAMES);
         assert_eq!(Stat::IncomingPackets as usize, 0);
-        assert_eq!(Stat::VoicePing as usize, STAT_COUNT - 1);
+        assert_eq!(Stat::JavaNamesThrottled as usize, STAT_COUNT - 1);
         assert_eq!(std::mem::size_of::<Statistics>(), STAT_COUNT * 8);
     }
 

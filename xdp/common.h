@@ -226,6 +226,29 @@ struct ip_state
 _Static_assert(sizeof(struct ip_state) == 32, "ip_state size mismatch!");
 
 /*
+ * Login names per source ip, for NAMES_PER_IP. Bots that share a few
+ * addresses (proxy lists, residential proxies) log in under a new random
+ * name every time, while a player behind one address keeps his name: so
+ * the filter counts *distinct* names. A name already seen from the address
+ * always gets in again, also while new names are blocked.
+ *
+ * Kept apart from ip_state: only ips that log in need it, and the window is
+ * much longer than LIMIT_WINDOW_NS. Proven players are counted too, since a
+ * bot that idles long enough earns the good mark.
+ */
+#define NAMES_MAX 8 // most names remembered per ip, also the highest limit
+
+struct name_state
+{
+    __u64 window_start;          // ktime the first name of this window arrived
+    __u64 blocked_until;         // new names are refused until this ktime
+    __u32 hashes[NAMES_MAX];     // names of this window, see login_name_hash
+    __u32 count;                 // used slots of hashes
+    __u32 pad;
+};
+_Static_assert(sizeof(struct name_state) == 56, "name_state size mismatch!");
+
+/*
  * Per cpu state, reset lazily every second: how many openers from unproven
  * ips this cpu let through (the budgets) and how many came from unknown ips
  * (which arms the retransmit challenge).

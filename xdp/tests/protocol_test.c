@@ -173,7 +173,9 @@ static __u8 run_ping(const __u8 *pkt, __u32 len)
 static __u8 run_login(const __u8 *pkt, __u32 len, __s32 protocol)
 {
     __u8 *heap = heap_copy(pkt, len, 0);
-    const __u8 ok = inspect_login_packet(heap, heap + len, heap + len, protocol);
+    const __u8 *name = NULL;
+    __u32 name_len = 0;
+    const __u8 ok = inspect_login_packet(heap, heap + len, heap + len, protocol, &name, &name_len);
     free(heap);
     return ok;
 }
@@ -712,6 +714,45 @@ static void test_login_uuid_eras(void)
     put_fill(&v765_short, 0xAB, 8);
     struct buf v765_short_pkt = packetize(&v765_short);
     CHECK(run_login(v765_short_pkt.b, v765_short_pkt.n, 765) == 0);
+}
+
+static void put_bytes(struct buf *p, const __u8 *bytes, __u32 count);
+
+static __u32 name_hash_of(const char *name)
+{
+    const __u32 len = (__u32)strlen(name);
+    __u8 *heap = heap_copy((const __u8 *)name, len, 0);
+    const __u32 hash = hash_login_name(heap, len, heap + len, heap + len);
+    free(heap);
+    return hash;
+}
+
+static void test_login_reports_name(void)
+{
+    struct buf body = {{0}, 0};
+    put_varint(&body, 0x00); // packet id
+    put_varint(&body, 5);
+    put_bytes(&body, (const __u8 *)"Steve", 5);
+    struct buf pkt = packetize(&body);
+    __u8 *heap = heap_copy(pkt.b, pkt.n, 0);
+    const __u8 *name = NULL;
+    __u32 name_len = 0;
+    CHECK(inspect_login_packet(heap, heap + pkt.n, heap + pkt.n, 47, &name, &name_len) == 1);
+    CHECK(name_len == 5);
+    CHECK(name == heap + 3); // packet length, packet id, name length
+    CHECK(name && memcmp(name, "Steve", 5) == 0);
+    free(heap);
+
+    // names compare like the server compares them: without case
+    CHECK(name_hash_of("Steve") == name_hash_of("steve"));
+    CHECK(name_hash_of("Steve") != name_hash_of("Steve_"));
+    CHECK(name_hash_of("tg_ebashft_qpeis") != name_hash_of("tg_ebashft_qpeit"));
+    CHECK(name_hash_of("") != 0); // 0 marks an empty slot
+
+    // a name running past the payload can not be hashed
+    __u8 *cut = heap_copy((const __u8 *)"Steve", 3, 0);
+    CHECK(hash_login_name(cut, 5, cut + 3, cut + 3) == 0);
+    free(cut);
 }
 
 static void test_login_rejects_length_mismatch(void)
@@ -1306,6 +1347,7 @@ int main(void)
     test_login_1_19_key_block();
     test_login_uuid_eras();
     test_login_rejects_length_mismatch();
+    test_login_reports_name();
     test_host_hash();
     test_host_wildcard();
     test_handshake_reports_host();
