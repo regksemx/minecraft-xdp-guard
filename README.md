@@ -249,6 +249,10 @@ a player connecting from an address the filter has never seen gets in about a
 second later. All numbers, the method and how to reproduce them:
 [docs/benchmarks.md](docs/benchmarks.md).
 
+In production: a SYN flood of up to 92,000 dropped packets per second hit a
+network with 2,500 players online, and the player count did not move.
+[The write-up](docs/incidents/2026-11-29-syn-flood.md).
+
 ## How it works
 
 | Protected | Transport | What a client has to prove |
